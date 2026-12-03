@@ -27,9 +27,14 @@ offerta.json:
   "sconti": [{"descrizione": "...", "su": "mansioni_aggiuntive", "percentuale": 100},
              {"descrizione": "...", "importo": 20.00}],
   "grafica": "tu-formi",             # id in GRAFICHE oppure null (nessuna grafica)
-  "nota": "testo facoltativo sotto il riepilogo"
+  "nota": "testo facoltativo sotto il riepilogo",
+  "servizi": [{"tipo": "dvr", "qta": 3, "prezzo": 350.00},          # facoltativo: servizi una tantum
+              {"descrizione": "...", "dettaglio": "...", "qta": 1, "prezzo": 500.00,
+               "unita": "intervento", "pagamento": "alla consegna"}]
 }
-"su" ammette: lavoratori, mansioni_aggiuntive, preposti, aggiornamenti, totale.
+"su" ammette: lavoratori, mansioni_aggiuntive, preposti, aggiornamenti, totale (= totale KIT).
+I servizi sono una tantum: fuori dal canone annuo, senza rinnovo, con il loro pagamento;
+"tipo" prende da SERVIZI descrizione, dettaglio, unita e pagamento (sovrascrivibili), il prezzo va sempre dato.
 """
 
 import math
@@ -62,6 +67,13 @@ CATALOGO = {
     "aggiornamenti": ("KIT Aggiornamenti – lavoratori (6 h ogni 5 anni) e preposti (6 h ogni 2 anni)", 149.00),
 }
 ORDINE_KIT = ["lavoratori", "preposti", "aggiornamenti"]
+
+# Servizi una tantum: modelli pronti; il prezzo lo decide sempre il compilatore.
+SERVIZI = {
+    "dvr": {"descrizione": "DVR generale (base) da remoto",
+            "dettaglio": "Valutazione dei rischi D.Lgs. 81/08 redatta da remoto",
+            "unita": "sede", "pagamento": "alla consegna del documento"},
+}
 
 # Grafiche per la prima pagina. "prezzi": prezzi stampati nella grafica,
 # da confrontare con l'offerta (STEP della SKILL).
@@ -127,7 +139,27 @@ def calcola_righe(spec: dict) -> dict:
     totale = round(sum(r["importo"] for r in righe), 2)
     if totale < 0:
         raise ValueError("Il totale risulta negativo: controlla gli sconti")
-    return {"kit": kit, "righe": righe, "totale": totale}
+    servizi = [_servizio(s) for s in spec.get("servizi") or []]
+    return {"kit": kit, "righe": righe, "totale": totale, "servizi": servizi,
+            "totale_servizi": round(sum(s["importo"] for s in servizi), 2)}
+
+
+def _servizio(s: dict) -> dict:
+    """Voce una tantum: modello da SERVIZI (se "tipo") + campi del compilatore."""
+    tipo = s.get("tipo")
+    if tipo and tipo not in SERVIZI:
+        raise ValueError(f"Servizio ignoto {tipo!r}; disponibili: {list(SERVIZI)} oppure voce libera")
+    v = {"unita": None, "pagamento": "alla consegna", **SERVIZI.get(tipo, {}), **s}
+    if not v.get("descrizione") or v.get("prezzo") is None:
+        raise ValueError(f"Servizio {s}: servono 'descrizione' (o 'tipo') e 'prezzo'")
+    qta, prezzo = int(v.get("qta", 1)), float(v["prezzo"])
+    if qta < 1 or prezzo < 0:
+        raise ValueError(f"Servizio {v['descrizione']!r}: qta >= 1 e prezzo >= 0")
+    per = f" per {v['unita']}" if v["unita"] else ""
+    calcolo = f"{qta} × {formatta_eur(prezzo)}{per}" if qta > 1 or v["unita"] else None
+    descr = " · ".join(x for x in (v.get("dettaglio"), calcolo) if x) or None
+    return {"voce": v["descrizione"], "descr": descr, "qta": qta, "prezzo": prezzo,
+            "importo": round(qta * prezzo, 2), "pagamento": v["pagamento"]}
 
 
 def _set_cell_shading(cell, color_hex):
@@ -424,24 +456,35 @@ def _p(cell_o_doc, prima=0, dopo=0, align=WD_ALIGN_PARAGRAPH.LEFT, nuovo=True):
 
 
 def _righe_riepilogo(info):
+    """Righe del riquadro: ("voce", nome, descr, importo, sconto) | ("totale", etichetta, importo)
+    | ("sezione", titolo, nota)."""
     out = []
     for r in info["righe"]:
         k = r["chiave"]
         if k in DESCRIZIONI:
             nome, descr = DESCRIZIONI[k]
-            out.append((nome, descr, r["importo"], False))
+            out.append(("voce", nome, descr, r["importo"], False))
         elif k == "mansioni_aggiuntive":
-            out.append(("Mansioni aggiuntive KIT Lavoratori", f"{r['qta']} oltre la 3ª × {formatta_eur(EXTRA_PER_MANSIONE)}",
+            out.append(("voce", "Mansioni aggiuntive KIT Lavoratori", f"{r['qta']} oltre la 3ª × {formatta_eur(EXTRA_PER_MANSIONE)}",
                         r["importo"], False))
         else:
-            out.append((r["voce"], None, r["importo"], True))
+            out.append(("voce", r["voce"], None, r["importo"], True))
+    if not info["servizi"]:
+        return out + [("totale", "Totale annuo", info["totale"])]
+    pagamenti = {s["pagamento"] for s in info["servizi"]}
+    out.append(("totale", "Totale annuo KIT (canone)", info["totale"]))
+    out.append(("sezione", "SERVIZI UNA TANTUM", f"pagamento {pagamenti.pop()}" if len(pagamenti) == 1 else "pagamento per voce"))
+    for s in info["servizi"]:
+        descr = s["descr"] if len(pagamenti) <= 1 else " · ".join(x for x in (s["descr"], f"pagamento {s['pagamento']}") if x)
+        out.append(("voce", s["voce"], descr, s["importo"], False))
+    out.append(("totale", "Totale servizi una tantum", info["totale_servizi"]))
     return out
 
 
 def _box_riepilogo(doc, info, compatto=False):
     k = 0.5 if compatto else 1
     righe = _righe_riepilogo(info)
-    t = _tabella_senza_bordi(doc, len(righe) + 2, 2, (Cm(12.0), Cm(5.0)))
+    t = _tabella_senza_bordi(doc, len(righe) + 1, 2, (Cm(12.0), Cm(5.0)))
     grigio = ("D9D9D9", 4)
     # intestazione verde
     h0, h1 = t.cell(0, 0), t.cell(0, 1)
@@ -450,29 +493,47 @@ def _box_riepilogo(doc, info, compatto=False):
                                                                     dx=(VERDE, 8) if c is h1 else None)
         c.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
     _run(_p(h0, nuovo=False), "LA VOSTRA PROPOSTA IN SINTESI", bold=True, size=12, colore="FFFFFF")
-    _run(_p(h1, nuovo=False, align=WD_ALIGN_PARAGRAPH.RIGHT), "canone annuo · IVA esclusa", size=8, colore="DDE5E0")
-    # voci
-    for i, (nome, descr, importo, sconto) in enumerate(righe, start=1):
+    _run(_p(h1, nuovo=False, align=WD_ALIGN_PARAGRAPH.RIGHT),
+         "IVA esclusa" if info["servizi"] else "canone annuo · IVA esclusa", size=8, colore="DDE5E0")
+    for i, riga in enumerate(righe, start=1):
         c0, c1 = t.cell(i, 0), t.cell(i, 1)
-        for c in (c0, c1):
-            _margini(c, 30 if compatto else 90, 30 if compatto else 90); c.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
         _bordi(c0, sotto=grigio, sx=grigio); _bordi(c1, sotto=grigio, dx=grigio)
-        colore = ROSSO if sconto else None
-        _run(_p(c0, nuovo=False), nome, size=10, colore=colore)
-        if descr:
-            _run(_p(c0), descr, size=8, colore=GRIGIO)
-        _run(_p(c1, nuovo=False, align=WD_ALIGN_PARAGRAPH.RIGHT), formatta_eur(importo), size=10, colore=colore)
-    # totale
-    n = len(righe) + 1
-    t0, t1 = t.cell(n, 0), t.cell(n, 1)
-    for c in (t0, t1):
-        _set_cell_shading(c, CREMA); _margini(c, int(140 * k), int(140 * k)); c.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
-    _bordi(t0, sotto=grigio, sx=grigio); _bordi(t1, sotto=grigio, dx=grigio)
-    _run(_p(t0, nuovo=False), "Totale annuo", bold=True, size=11)
-    _run(_p(t1, nuovo=False, align=WD_ALIGN_PARAGRAPH.RIGHT), formatta_eur(info["totale"]), bold=True, size=18, colore=VERDE)
+        for c in (c0, c1):
+            c.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+        if riga[0] == "voce":
+            _, nome, descr, importo, sconto = riga
+            for c in (c0, c1):
+                _margini(c, 30 if compatto else 90, 30 if compatto else 90)
+            colore = ROSSO if sconto else None
+            _run(_p(c0, nuovo=False), nome, size=10, colore=colore)
+            if descr:
+                _run(_p(c0), descr, size=8, colore=GRIGIO)
+            _run(_p(c1, nuovo=False, align=WD_ALIGN_PARAGRAPH.RIGHT), formatta_eur(importo), size=10, colore=colore)
+        elif riga[0] == "sezione":
+            for c in (c0, c1):
+                _margini(c, int(110 * k), int(50 * k))
+            _run(_p(c0, nuovo=False), riga[1], bold=True, size=9, colore=VERDE)
+            _run(_p(c1, nuovo=False, align=WD_ALIGN_PARAGRAPH.RIGHT), riga[2], size=8, colore=GRIGIO)
+        else:
+            for c in (c0, c1):
+                _set_cell_shading(c, CREMA); _margini(c, int(140 * k), int(140 * k))
+            _run(_p(c0, nuovo=False), riga[1], bold=True, size=11)
+            _run(_p(c1, nuovo=False, align=WD_ALIGN_PARAGRAPH.RIGHT), formatta_eur(riga[2]), bold=True, size=18, colore=VERDE)
     for r in t.rows:
         r._tr.get_or_add_trPr().append(OxmlElement("w:cantSplit"))
     return t
+
+
+def _pagamento_servizi(info):
+    """Una frase sul pagamento dei servizi una tantum (IVA esclusa)."""
+    gruppi = {}
+    for s in info["servizi"]:
+        gruppi.setdefault(s["pagamento"], []).append(s)
+    if len(gruppi) == 1:
+        (pag,) = gruppi
+        return f"Servizi una tantum ({formatta_eur(info['totale_servizi'])} + IVA): bonifico {pag}."
+    return " ".join(f"{s['voce']} ({formatta_eur(s['importo'])} + IVA): bonifico {s['pagamento']}."
+                    for s in info["servizi"])
 
 
 def _badge(p, numero):
@@ -494,9 +555,12 @@ def _passi(container_cell, info, data_str, compatto=False):
         p = _p(c, nuovo=False)
         _badge(p, i + 1)
         _run(p, "  " + titolo.upper(), bold=True, size=10, colore=VERDE)
-        _run(_p(c, prima=2), testo.format(
+        testo = testo.format(
             totale=formatta_eur(info["totale"]), iva=formatta_eur(iva), ivato=formatta_eur(info["totale"] + iva),
-            aliquota=ALIQUOTA_IVA, data=data_str), size=9)
+            aliquota=ALIQUOTA_IVA, data=data_str)
+        if titolo == "Pagamento" and info["servizi"]:
+            testo = "KIT: " + testo + ". " + _pagamento_servizi(info)
+        _run(_p(c, prima=2), testo, size=9)
     return n
 
 
@@ -508,7 +572,9 @@ def _larghezza_grafica(cliente, info, spec):
     Se cambiano font, testi o spaziature della pagina 1, ricalibrare le costanti."""
     L, H_PIENA, H_MIN, MARGINE = 9.8, 243.8, 180.0, 107.7     # cm, pt, pt, pt
     righe = _righe_riepilogo(info)
-    extra = sum(31.3 if d else 21.6 for _, d, _, _ in righe) - 31.3
+    # ponytail: altezze sezione/secondo totale stimate, verificate a vista sul PDF di prova con DVR
+    alt = {"sezione": 20.0, "totale": 37.0}
+    extra = sum(alt[r[0]] if r[0] != "voce" else (31.3 if r[2] else 21.6) for r in righe) - 31.3 - 37.0
     n_ind = len([r for r in cliente["indirizzo"].split("\n") if r.strip()]) + 1
     extra += 12.1 * max(0, n_ind - 3)
     extra += 14.5 * (math.ceil(len(cliente["ragione"]) / 28) - 1)
@@ -550,7 +616,8 @@ def pagina_lettera(doc, cliente, info, spec, data_str):
     p = _p(doc, prima=4, dopo=5 if compatto else 10, align=WD_ALIGN_PARAGRAPH.JUSTIFY)
     _run(p, "In seguito ai colloqui intercorsi, Vi proponiamo i KIT FORMASUBITO: il Datore di Lavoro eroga direttamente "
             "la formazione obbligatoria ai propri lavoratori e preposti, con progetto formativo e documenti già "
-            "predisposti da noi sulle mansioni del Vostro DVR.", size=10)
+            "predisposti da noi sulle mansioni del Vostro DVR."
+            + (" Includiamo inoltre i servizi richiesti, indicati a parte nel riepilogo." if info["servizi"] else ""), size=10)
 
     _box_riepilogo(doc, info, compatto)
     if spec.get("nota"):
@@ -658,6 +725,10 @@ def main():
     for r in info["righe"]:
         print(f"  {r['voce'][:60]:<60} {r['qta']:>3}  {formatta_eur(r['importo']):>12}")
     print(f"  {'Totale annuo (IVA esclusa)':<60}      {formatta_eur(info['totale']):>12}")
+    for s in info["servizi"]:
+        print(f"  [una tantum] {s['voce'][:47]:<47} {s['qta']:>3}  {formatta_eur(s['importo']):>12}  pagamento {s['pagamento']}")
+    if info["servizi"]:
+        print(f"  {'Totale servizi una tantum (IVA esclusa)':<60}      {formatta_eur(info['totale_servizi']):>12}")
     print(f"  Grafica: {spec.get('grafica', 'tu-formi') or 'nessuna'}")
     print(f"  Data: {info['data']}   Output: {info['out_path']}")
 
@@ -672,7 +743,14 @@ def _autoverifica():
     assert calcola_righe({"kit": ["preposti", "aggiornamenti"]})["totale"] == 298.00
     assert calcola_righe({"kit": ["lavoratori", "preposti", "aggiornamenti"], "mansioni": 3, "bundle": False})["totale"] == 547.00
     assert calcola_righe({"kit": ["preposti"], "sconti": [{"descrizione": "x", "importo": 49}]})["totale"] == 100.00
-    for bad in ({"kit": []}, {"kit": ["lavoratori"]}, {"kit": ["preposti"], "sconti": [{"descrizione": "x", "su": "lavoratori", "percentuale": 10}]}):
+    i = calcola_righe({"kit": ["preposti"], "servizi": [{"tipo": "dvr", "qta": 3, "prezzo": 350},
+                                                        {"descrizione": "Sopralluogo", "prezzo": 120, "pagamento": "a 30 gg"}]})
+    assert (i["totale"], i["totale_servizi"]) == (149.00, 1170.00), i
+    assert i["servizi"][0]["pagamento"] == "alla consegna del documento" and "3 × 350,00 € per sede" in i["servizi"][0]["descr"]
+    assert len([r for r in _righe_riepilogo(i) if r[0] == "totale"]) == 2
+    for bad in ({"kit": ["preposti"], "servizi": [{"tipo": "dvr", "qta": 3}]},
+                {"kit": ["preposti"], "servizi": [{"tipo": "xyz", "prezzo": 1}]},
+                {"kit": []}, {"kit": ["lavoratori"]}, {"kit": ["preposti"], "sconti": [{"descrizione": "x", "su": "lavoratori", "percentuale": 10}]}):
         try:
             calcola_righe(bad)
         except ValueError:
